@@ -2,7 +2,7 @@
 // @id              tgisland-dynamic-island
 // @name            Dynamic Island for Windows 10 & 11 (TGIsland)
 // @description     TGIsland floating HUD for Windows 10 & 11 featuring a 4-band EQ music visualizer, timeline scrubbing, scroll-wheel volume & brightness, inline stopwatch, and redesigned live alerts.
-// @version         1.7.0
+// @version         1.7.3
 // @author          Tejash
 // @github          https://github.com/Tejash2649
 // @include         windhawk.exe
@@ -24,7 +24,7 @@
 
 - **4-Band Audio Visualizer & Peak Lightning:** Splits playback audio (speakers & Bluetooth headphones) into **Treble**, **Upper-Mid**, **Low-Mid / Volume**, and **Bass** across 4 bars (left-to-right). Bars smoothly bloom into electric purple on heavy hits and trigger a crackling lightning animation on peak bass drops.
 - **Click-to-Toggle Bars & Timeline Scrubber:** Click the 4 visualizer bars (or paused grey dots) in either closed or expanded view to Play/Pause. Expand TGIsland to scrub or rewind directly along the track progress bar.
-- **Scroll-Wheel Volume & Brightness:** Scroll directly on closed TGIsland to adjust system volume (with live volume HUD feedback). Scroll on the **Eye icon** to increase or decrease screen brightness on supported laptop displays.
+- **Scroll-Wheel Volume & Brightness:** Scroll directly on closed TGIsland to adjust system volume (with live volume HUD feedback). Scroll on the **Eye icon** to adjust screen brightness via WMI on supported laptop displays. When WMI brightness is unavailable (such as on desktop/external monitors), TGIsland falls back to a software gamma ramp (`SetDeviceGammaRamp`) that scales the existing screen ramp (preserving color calibration, dimming the whole screen in software below 100%, and gently lifting gamma above 100%). The original ramp is saved and restored when the mod unloads; if the process is forcefully killed before unload, the last ramp remains until reboot or display reset.
 - **Built-in Stopwatch & Optional TG Timer Sync:** Click the inline `00:00` stopwatch next to the clock to start/pause, double-click to reset (continues past 59 minutes as `1:00:00`). Works standalone out of the box, with optional `Sync Stopwatch (TG Timer)` and `Sync Countdown (TG Timer)` settings to sync with the external [TG Timer](https://tgtimer.pages.dev/download) desktop study timer/countdown app over local named pipes.
 - **Color Emoji Support & Redesigned Alerts:** Full color emoji rendering across track titles, notifications, and clipboard previews, alongside redesigned Volume, Notification, Clipboard, Caps/Num Lock, Battery, and Device alerts.
 - **Live Animated Weather:** Displays live condition icons (**Sunny**, **Partly Cloudy**, **Cloudy**, **Rainy**, **Snowy**) with smooth animations and temperature in Celsius or Fahrenheit. Enabled by default (`Weather widget`; toggleable anytime in Windhawk Settings or the right-click menu). When enabled, fetches condition and temperature over HTTPS from `https://wttr.in` once at startup and every **15 minutes** (20 s retry on failure), using your local Windows timezone/region (or optional `WeatherLocation` setting) so VPNs do not skew the weather.
@@ -561,6 +561,14 @@ std::atomic<int> g_idleTab = 0;
 bool g_stopwatchRunning = false;
 double g_stopwatchAccumulated = 0.0;
 double g_stopwatchStarted = 0.0;
+bool g_localTimerRunning = false;
+double g_localTimerDurationSec = 300.0;
+double g_localTimerRemainingSec = 300.0;
+double g_localTimerStartedAt = 0.0;
+std::mutex g_gammaMutex;
+WORD g_origGammaRamp[3][256] = {};
+bool g_gammaRampSaved = false;
+int g_softBrightnessLevel = 100;
 D2D1_RECT_F g_stopwatchRect = {};
 bool g_stopwatchPressed = false;
 bool g_stopwatchResetClick = false;
@@ -3339,6 +3347,53 @@ void AdjustEndpointVolume(float deltaScalar) {
 std::atomic<int> g_pendingBrightnessDelta{0};
 std::atomic<bool> g_brightnessWorkerActive{false};
 
+void ApplySoftwareBrightnessDelta(int delta) {
+    if (delta == 0) return;
+    std::lock_guard lock(g_gammaMutex);
+    HDC hdc = GetDC(nullptr);
+    if (!hdc) return;
+    if (!g_gammaRampSaved) {
+        if (!GetDeviceGammaRamp(hdc, g_origGammaRamp)) {
+            ReleaseDC(nullptr, hdc);
+            return;
+        }
+        g_gammaRampSaved = true;
+    }
+    g_softBrightnessLevel = ClampInt(g_softBrightnessLevel + delta, 30, 150);
+    WORD ramp[3][256];
+    if (g_softBrightnessLevel <= 100) {
+        const float gain = static_cast<float>(g_softBrightnessLevel) / 100.0f;
+        for (int c = 0; c < 3; ++c) {
+            for (int i = 0; i < 256; ++i) {
+                ramp[c][i] = static_cast<WORD>(std::clamp(g_origGammaRamp[c][i] * gain, 0.0f, 65535.0f));
+            }
+        }
+    } else {
+        // Use a strictly monotonic gamma curve above 100% so Windows accepts the ramp while lifting midtones
+        const float exp = 1.0f / (1.0f + static_cast<float>(g_softBrightnessLevel - 100) / 60.0f);
+        for (int c = 0; c < 3; ++c) {
+            for (int i = 0; i < 256; ++i) {
+                const float norm = static_cast<float>(g_origGammaRamp[c][i]) / 65535.0f;
+                ramp[c][i] = static_cast<WORD>(std::clamp(std::pow(norm, exp) * 65535.0f, 0.0f, 65535.0f));
+            }
+        }
+    }
+    SetDeviceGammaRamp(hdc, ramp);
+    ReleaseDC(nullptr, hdc);
+}
+
+void RestoreOriginalGammaRamp() {
+    std::lock_guard lock(g_gammaMutex);
+    if (!g_gammaRampSaved) return;
+    HDC hdc = GetDC(nullptr);
+    if (hdc) {
+        SetDeviceGammaRamp(hdc, g_origGammaRamp);
+        ReleaseDC(nullptr, hdc);
+    }
+    g_gammaRampSaved = false;
+    g_softBrightnessLevel = 100;
+}
+
 void AdjustScreenBrightness(int deltaPercent) {
     if (deltaPercent == 0) {
         return;
@@ -3448,48 +3503,10 @@ void AdjustScreenBrightness(int deltaPercent) {
                     }
                 }
             } else {
-                int delta = g_pendingBrightnessDelta.exchange(0);
-                if (delta != 0) {
-                    static std::atomic<int> s_softBrightness{100};
-                    int next = ClampInt(s_softBrightness.load() + delta, 30, 150);
-                    s_softBrightness.store(next);
-                    const float gain = static_cast<float>(next) / 100.0f;
-                    WORD ramp[3][256];
-                    for (int i = 0; i < 256; ++i) {
-                        const float v = std::clamp((i / 255.0f) * gain, 0.0f, 1.0f);
-                        const WORD w = static_cast<WORD>(v * 65535.0f);
-                        ramp[0][i] = w;
-                        ramp[1][i] = w;
-                        ramp[2][i] = w;
-                    }
-                    HDC hdc = GetDC(nullptr);
-                    if (hdc) {
-                        SetDeviceGammaRamp(hdc, ramp);
-                        ReleaseDC(nullptr, hdc);
-                    }
-                }
+                ApplySoftwareBrightnessDelta(g_pendingBrightnessDelta.exchange(0));
             }
         } else {
-            int delta = g_pendingBrightnessDelta.exchange(0);
-            if (delta != 0) {
-                static std::atomic<int> s_softBrightnessFallback{100};
-                int next = ClampInt(s_softBrightnessFallback.load() + delta, 30, 150);
-                s_softBrightnessFallback.store(next);
-                const float gain = static_cast<float>(next) / 100.0f;
-                WORD ramp[3][256];
-                for (int i = 0; i < 256; ++i) {
-                    const float v = std::clamp((i / 255.0f) * gain, 0.0f, 1.0f);
-                    const WORD w = static_cast<WORD>(v * 65535.0f);
-                    ramp[0][i] = w;
-                    ramp[1][i] = w;
-                    ramp[2][i] = w;
-                }
-                HDC hdc = GetDC(nullptr);
-                if (hdc) {
-                    SetDeviceGammaRamp(hdc, ramp);
-                    ReleaseDC(nullptr, hdc);
-                }
-            }
+            ApplySoftwareBrightnessDelta(g_pendingBrightnessDelta.exchange(0));
         }
 
         if (SUCCEEDED(hrCo)) {
@@ -3996,7 +4013,7 @@ void RefreshTgTimerSnapshot() {
     if (!g_settings.tgTimerSync) return;
     TgTimerSnapshot snapshot;
     { std::lock_guard lock(g_tgTimerMutex); snapshot = g_tgTimerSnapshot; }
-    if (!snapshot.available) return;
+    if (!snapshot.available || !snapshot.signedIn) return;
     const double seconds = (snapshot.elapsed + (snapshot.running ?
         std::max(0.0, TgTimerWallMilliseconds() - snapshot.updatedAt) : 0.0)) / 1000.0;
     if (g_stopwatchRunning != snapshot.running ||
@@ -4035,6 +4052,20 @@ void ToggleStopwatch() {
 }
 
 void ResetStopwatch() {
+    if (g_settings.tgTimerSync) {
+        TgTimerSnapshot snap;
+        {
+            std::lock_guard lock(g_tgTimerMutex);
+            snap = g_tgTimerSnapshot;
+        }
+        if (!snap.available || !snap.signedIn) {
+            const std::wstring tgTimerPath = FindInstalledTgTimerPath();
+            if (!tgTimerPath.empty()) {
+                ShellExecuteW(nullptr, L"open", tgTimerPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            return;
+        }
+    }
     g_stopwatchRunning = false;
     g_stopwatchAccumulated = 0.0;
     g_stopwatchStarted = 0.0;
@@ -4052,6 +4083,47 @@ struct VisibleTimerDisplay {
     std::wstring label;
     double seconds = 0.0;
 };
+
+double LocalTimerRemaining() {
+    if (!g_localTimerRunning) return std::max(0.0, g_localTimerRemainingSec);
+    const double rem = g_localTimerRemainingSec - (NowSeconds() - g_localTimerStartedAt);
+    if (rem <= 0.0) {
+        g_localTimerRemainingSec = 0.0;
+        g_localTimerRunning = false;
+        return 0.0;
+    }
+    return rem;
+}
+
+void ToggleLocalTimer() {
+    if (g_localTimerRunning) {
+        g_localTimerRemainingSec = LocalTimerRemaining();
+        g_localTimerRunning = false;
+    } else {
+        if (g_localTimerRemainingSec <= 0.0) {
+            g_localTimerRemainingSec = g_localTimerDurationSec > 0.0 ? g_localTimerDurationSec : 300.0;
+        }
+        g_localTimerStartedAt = NowSeconds();
+        g_localTimerRunning = true;
+    }
+}
+
+void AddLocalTimerMinutes(int minutes) {
+    const double cur = LocalTimerRemaining();
+    const double next = std::clamp(cur + static_cast<double>(minutes) * 60.0, 0.0, 356400.0);
+    g_localTimerRemainingSec = next;
+    if (!g_localTimerRunning) {
+        g_localTimerDurationSec = next;
+    } else {
+        g_localTimerStartedAt = NowSeconds();
+    }
+}
+
+void ResetLocalTimer() {
+    g_localTimerRunning = false;
+    g_localTimerRemainingSec = g_localTimerDurationSec > 0.0 ? g_localTimerDurationSec : 300.0;
+    g_localTimerStartedAt = 0.0;
+}
 
 std::vector<VisibleTimerDisplay> CollectVisibleTimerDisplays(const Settings& settings) {
     std::vector<VisibleTimerDisplay> out;
@@ -4071,8 +4143,7 @@ std::vector<VisibleTimerDisplay> CollectVisibleTimerDisplays(const Settings& set
             }
         }
         if (out.empty() && settings.showTimer) {
-            // Standalone timer indicator until TG Timer's multi-user countdown pipe connects
-            out.push_back({L"Timer", 0.0});
+            out.push_back({L"Timer", LocalTimerRemaining()});
         }
     }
     if (settings.showStopwatch && !hasRemoteStopwatch) {
@@ -4182,7 +4253,10 @@ enum class MenuActionKind {
     StopwatchResetLocal,
     ShowTimer,
     ShowTimerChevron,
+    TimerToggleLocal,
+    TimerAdd5Local,
     TimerSaveLocal,
+    TimerLoadLocal,
     TimerResetLocal,
     TgTimerSync,
     TgTimerCountdown,
@@ -4369,11 +4443,34 @@ void ExecuteMenuAction(MenuActionKind action, int arg) {
             g_menu.timerSubOpen = !g_menu.timerSubOpen;
             g_menu.dirty = true;
             break;
-        case MenuActionKind::TimerSaveLocal:
-            Wh_SetIntValue(L"LocalSavedTimerSec", 0);
+        case MenuActionKind::TimerToggleLocal:
+            ToggleLocalTimer();
+            g_layoutDirty = true;
             g_menu.dirty = true;
             break;
+        case MenuActionKind::TimerAdd5Local:
+            AddLocalTimerMinutes(5);
+            g_layoutDirty = true;
+            g_menu.dirty = true;
+            break;
+        case MenuActionKind::TimerSaveLocal:
+            Wh_SetIntValue(L"LocalSavedTimerSec", static_cast<int>(std::floor(LocalTimerRemaining())));
+            g_menu.dirty = true;
+            break;
+        case MenuActionKind::TimerLoadLocal: {
+            const int savedSec = Wh_GetIntValue(L"LocalSavedTimerSec", -1);
+            if (savedSec >= 0) {
+                g_localTimerRunning = false;
+                g_localTimerDurationSec = static_cast<double>(savedSec);
+                g_localTimerRemainingSec = static_cast<double>(savedSec);
+                g_localTimerStartedAt = 0.0;
+                g_layoutDirty = true;
+                g_menu.dirty = true;
+            }
+            break;
+        }
         case MenuActionKind::TimerResetLocal:
+            ResetLocalTimer();
             g_layoutDirty = true;
             g_menu.dirty = true;
             break;
@@ -4514,7 +4611,7 @@ class MenuRenderer {
         const float weatherUnitH = (2.0f * unitRowH) * unitF;
         const float weatherSubH = (3.0f * subRowH + weatherUnitH) * weatherF;
         const float swSubH = (3.0f * subRowH) * swSubF;
-        const float tmSubH = (2.0f * subRowH) * tmSubF;
+        const float tmSubH = (5.0f * subRowH) * tmSubF;
 
         const int themeCount = 10;
         const int tgCount = g_menu.tgTimerPath.empty() ? 5 : 6;
@@ -4904,8 +5001,24 @@ class MenuRenderer {
                 const float subVisH = tmSubH;
                 target_->PushAxisAlignedClip(D2D1::RectF(0, iy, menuW, iy + subVisH), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 float sy = iy;
-                DrawItemRow(sy, subRowH, 16.0f * s, L"Save (Local)", false, false, false, subAlpha,
+                DrawItemRow(sy, subRowH, 16.0f * s, g_localTimerRunning ? L"Pause" : L"Start", false, false, false, subAlpha,
+                            MenuActionKind::TimerToggleLocal, 0, false, 0.0f, MenuActionKind::None, subFmt_.Get());
+                sy += subRowH;
+                DrawItemRow(sy, subRowH, 16.0f * s, L"+5 Min", false, false, false, subAlpha,
+                            MenuActionKind::TimerAdd5Local, 0, false, 0.0f, MenuActionKind::None, subFmt_.Get());
+                sy += subRowH;
+                const int savedTmSec = Wh_GetIntValue(L"LocalSavedTimerSec", -1);
+                wchar_t saveTmLabel[64];
+                if (savedTmSec >= 0) {
+                    swprintf_s(saveTmLabel, L"Save (Local) [%02d:%02d]", savedTmSec / 60, savedTmSec % 60);
+                } else {
+                    wcscpy_s(saveTmLabel, L"Save (Local)");
+                }
+                DrawItemRow(sy, subRowH, 16.0f * s, saveTmLabel, false, false, false, subAlpha,
                             MenuActionKind::TimerSaveLocal, 0, false, 0.0f, MenuActionKind::None, subFmt_.Get());
+                sy += subRowH;
+                DrawItemRow(sy, subRowH, 16.0f * s, L"Load Saved", false, false, false, subAlpha,
+                            MenuActionKind::TimerLoadLocal, 0, false, 0.0f, MenuActionKind::None, subFmt_.Get());
                 sy += subRowH;
                 DrawItemRow(sy, subRowH, 16.0f * s, L"Reset", false, false, false, subAlpha,
                             MenuActionKind::TimerResetLocal, 0, false, 0.0f, MenuActionKind::None, subFmt_.Get());
@@ -9463,10 +9576,12 @@ void WhTool_ModSettingsChanged() {
 }
 
 void WhTool_ModUninit() {
+    RestoreOriginalGammaRamp();
     if (g_hwnd) {
         PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
     }
     StopThreads();
+    RestoreOriginalGammaRamp();
     Wh_Log(L"TGIsland unloaded.");
 }
 
